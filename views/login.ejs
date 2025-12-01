@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Login | Supermarket App</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+
+  <style>
+    html, body {
+      height: 100%;
+    }
+
+    body {
+      display: flex;
+      flex-direction: column;
+      background: linear-gradient(135deg, #fff7e6, #ffe0b3);
+      font-family: 'Segoe UI', sans-serif;
+    }
+
+    main {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+
+    .auth-wrapper {
+      max-width: 480px;
+      width: 100%;
+    }
+
+    .auth-card {
+      background: #fffef8;
+      border-radius: 18px;
+      box-shadow: 0 8px 20px rgba(0, 0, 0, 0.08);
+      padding: 28px 32px 32px;
+      border: 1px solid #ffe1a6;
+    }
+
+    .auth-header {
+      text-align: center;
+      margin-bottom: 18px;
+    }
+
+    .auth-header h1 {
+      font-size: 1.8rem;
+      font-weight: 700;
+      color: #ff9800;
+      margin-bottom: 6px;
+    }
+
+    .auth-header p {
+      margin: 0;
+      color: #8a6d3b;
+      font-size: 0.95rem;
+    }
+
+    .badge-pill-label {
+      display: inline-block;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(255, 193, 7, 0.15);
+      color: #a86b00;
+      font-size: 0.8rem;
+      font-weight: 600;
+      margin-bottom: 8px;
+    }
+
+    .form-label {
+      font-weight: 600;
+      color: #5b3b00;
+    }
+
+    .form-control {
+      border-radius: 10px;
+      border-color: #ffe0a3;
+    }
+
+    .form-control:focus {
+      border-color: #ffb74d;
+      box-shadow: 0 0 0 0.2rem rgba(255, 167, 38, 0.25);
+    }
+
+    .btn-login {
+      background: linear-gradient(90deg, #ffb300, #ff9800);
+      border: none;
+      border-radius: 999px;
+      font-weight: 600;
+      padding: 10px 18px;
+      width: 100%;
+    }
+
+    .btn-login:hover {
+      background: linear-gradient(90deg, #ffa000, #fb8c00);
+    }
+
+    .small-text {
+      font-size: 0.85rem;
+      color: #8a6d3b;
+    }
+
+    .link-register {
+      color: #ff9800;
+      font-weight: 600;
+      text-decoration: none;
+    }
+
+    .link-register:hover {
+      text-decoration: underline;
+      color: #fb8c00;
+    }
+  </style>
+</head>
+
+<body>
+  <!-- Navbar -->
+  <%- include('partials/navbar', { user: user }) %>
+
+  <main>
+    <div class="auth-wrapper">
+      <div class="auth-card">
+        <div class="auth-header">
+          <span class="badge-pill-label">Welcome back 👋</span>
+          <h1>Login to Supermarket 🛒</h1>
+          <p>Access your cart, orders, and favourite groceries in one place.</p>
+        </div>
+
+        <% 
+          // Safe flash lists so the page won't crash
+          var errList = (typeof errors !== 'undefined' && errors) ? errors : [];
+          var msgList = (typeof messages !== 'undefined' && messages) ? messages : [];
+        %>
+
+        <% if (errList.length > 0) { %>
+          <div class="alert alert-danger py-2">
+            <% errList.forEach(function(error) { %>
+              <div><%= error %></div>
+            <% }); %>
+          </div>
+        <% } %>
+
+        <% if (msgList.length > 0) { %>
+          <div class="alert alert-success py-2">
+            <% msgList.forEach(function(message) { %>
+              <div><%= message %></div>
+            <% }); %>
+          </div>
+        <% } %>
+
+        <form action="/login" method="POST" class="mt-3">
+          <div class="mb-3">
+            <label for="email" class="form-label">Email address</label>
+            <input 
+              type="email" 
+              id="email" 
+              name="email" 
+              class="form-control" 
+              required>
+          </div>
+
+          <div class="mb-3">
+            <label for="password" class="form-label">Password</label>
+            <input 
+              type="password" 
+              id="password" 
+              name="password" 
+              class="form-control" 
+              required>
+          </div>
+
+          <button type="submit" class="btn btn-login mt-2">
+            Login
+          </button>
+        </form>
+
+        <div class="mt-3 text-center small-text">
+          New to Supermarket App?
+          <a href="/register" class="link-register">Create an account</a>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <!-- Footer -->
+  <%- include('partials/footer') %>
+</body>
+</html>
