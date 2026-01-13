@@ -124,6 +124,12 @@ app.post('/cart/update/:id', checkAuthenticated, cartController.updateQuantity);
 app.get('/checkout', checkAuthenticated, cartController.checkoutPage);
 app.post('/checkout', checkAuthenticated, cartController.placeOrder);
 
+// ---------- PayPal Routes ----------
+app.get('/paypal/success', checkAuthenticated, cartController.paypalSuccess);
+app.get('/paypal/cancel', checkAuthenticated, cartController.paypalCancel);
+app.post('/api/paypal/create-order', checkAuthenticated, cartController.paypalCreateOrder);
+app.post('/api/paypal/capture-order', checkAuthenticated, cartController.paypalCaptureOrder);
+
 // ---------- Order Routes ----------
 app.get('/orders', checkAuthenticated, orderController.listMyOrders);
 app.get('/orders/:id', checkAuthenticated, orderController.viewOrderDetails);

@@ -1,10 +1,11 @@
 // controllers/cartController.js
-// Cart controller that uses CartItemsModel (DB) + Product model + Orders + OrderItems.
+// Cart controller using CartItemsModel (DB) + Product model + Orders + OrderItems + PayPal
 
 const Product = require('../models/product');
-const CartItems = require('../models/cart_items');     
-const Orders = require('../models/orders');            
-const OrderItems = require('../models/order_items');   
+const CartItems = require('../models/cart_items');
+const Orders = require('../models/orders');
+const OrderItems = require('../models/order_items');
+const paypalService = require('../services/paypal');
 
 const cartController = {
 
@@ -44,12 +45,12 @@ const cartController = {
       }
 
       if (product.quantity <= 0) {
-        req.flash('error', `${product.productName} is out of stock.`);
+        req.flash('error', product.productName + ' is out of stock.');
         return res.redirect('/shopping');
       }
 
       if (quantity > product.quantity) {
-        req.flash('error', `Only ${product.quantity} left in stock.`);
+        req.flash('error', 'Only ' + product.quantity + ' left in stock.');
         return res.redirect('/shopping');
       }
 
@@ -59,13 +60,15 @@ const cartController = {
           return res.redirect('/shopping');
         }
 
-        const existing = (rows || []).find(ci => ci.product_id === productId);
+        const existing = (rows || []).find(function (ci) {
+          return ci.product_id === productId;
+        });
 
         if (existing) {
           const newQty = existing.quantity + quantity;
 
           if (newQty > product.quantity) {
-            req.flash('error', `Cannot exceed available stock (${product.quantity}).`);
+            req.flash('error', 'Cannot exceed available stock (' + product.quantity + ').');
             return res.redirect('/shopping');
           }
 
@@ -83,7 +86,7 @@ const cartController = {
               req.flash('error', 'Failed to add to cart.');
               return res.redirect('/shopping');
             }
-            req.flash('success', `${product.productName} added to cart.`);
+            req.flash('success', product.productName + ' added to cart.');
             return res.redirect('/cart');
           });
         }
@@ -102,7 +105,7 @@ const cartController = {
         return res.redirect('/cart');
       }
       req.flash('success', 'Item removed.');
-      res.redirect('/cart');
+      return res.redirect('/cart');
     });
   },
 
@@ -116,7 +119,7 @@ const cartController = {
         return res.redirect('/cart');
       }
       req.flash('success', 'Cart cleared.');
-      res.redirect('/cart');
+      return res.redirect('/cart');
     });
   },
 
@@ -131,7 +134,6 @@ const cartController = {
       return res.redirect('/cart');
     }
 
-    // 1) Check product stock
     Product.getById(productId, function (err, product) {
       if (err) {
         console.error('Error fetching product for updateQuantity:', err);
@@ -149,11 +151,13 @@ const cartController = {
       }
 
       if (newQty > product.quantity) {
-        req.flash('error', 'You cannot buy more than ' + product.quantity + ' units of ' + product.productName + '.');
+        req.flash(
+          'error',
+          'You cannot buy more than ' + product.quantity + ' units of ' + product.productName + '.'
+        );
         return res.redirect('/cart');
       }
 
-      // 2) Update cart item in DB
       CartItems.updateQuantity(userId, productId, newQty, function (err2) {
         if (err2) {
           console.error('Error updating cart quantity:', err2);
@@ -179,12 +183,15 @@ const cartController = {
 
       res.render('checkout', {
         user: req.session.user,
-        cart: rows || []
+        cart: rows || [],
+        paypalClientId: process.env.PAYPAL_CLIENT_ID
       });
     });
   },
 
-  // POST /checkout — validate stock, create order, reduce stock, clear cart
+  // POST /checkout — validates stock first, then:
+  // - PAYPAL: create PayPal order + redirect to approval link
+  // - Others: create local PAID order directly
   placeOrder(req, res) {
     const userId = req.session.user.id;
     const paymentMode = req.body.paymentMode;
@@ -194,56 +201,116 @@ const cartController = {
       return res.redirect('/checkout');
     }
 
-    // Load cart items
     CartItems.getAllByUser(userId, function (err, cart) {
-      if (err || !cart.length) {
+      if (err || !cart || cart.length === 0) {
         req.flash('error', 'Cart is empty.');
         return res.redirect('/cart');
       }
 
-      // Step 1: Validate stock
-      let itemsChecked = 0;
-      let stockError = null;
+      validateStock(cart, function (stockErr) {
+        if (stockErr) {
+          req.flash('error', stockErr);
+          return res.redirect('/cart');
+        }
 
-      cart.forEach(item => {
-        Product.getById(item.product_id, function (err2, product) {
-          if (err2 || !product || product.quantity < item.quantity) {
-            stockError = `Not enough stock for ${product ? product.productName : 'an item'}.`;
-          }
-          itemsChecked++;
-          if (itemsChecked === cart.length) {
-            if (stockError) {
-              req.flash('error', stockError);
-              return res.redirect('/cart');
-            }
-            createOrder(cart); // Continue if stock OK
-          }
+        if (paymentMode === 'PAYPAL') {
+          return startPaypal(cart);
+        }
+
+        // NETS / others: create local order immediately (same as your original behavior)
+        return createLocalOrder(cart, {
+          paymentMode: paymentMode,
+          status: 'PAID',
+          transactionId: null
         });
       });
 
-      // Step 2: Create Order + Order Items
-      function createOrder(cartItems) {
+      // -----------------------
+      // helper: validate stock
+      // -----------------------
+      function validateStock(cartItems, done) {
+        let checked = 0;
+        let errorMsg = null;
+
+        cartItems.forEach(function (item) {
+          Product.getById(item.product_id, function (err2, product) {
+            if (err2 || !product) {
+              errorMsg = 'Product not found for one of the items.';
+            } else if (product.quantity < item.quantity) {
+              errorMsg = 'Not enough stock for ' + product.productName + '.';
+            }
+
+            checked++;
+            if (checked === cartItems.length) {
+              return done(errorMsg);
+            }
+          });
+        });
+      }
+
+      // -----------------------
+      // helper: start PayPal
+      // -----------------------
+      function startPaypal(cartItems) {
+        let total = 0;
+        cartItems.forEach(function (item) {
+          total += Number(item.price) * Number(item.quantity);
+        });
+
+        const baseUrl = req.protocol + '://' + req.get('host');
+        const returnUrl = baseUrl + '/paypal/success';
+        const cancelUrl = baseUrl + '/paypal/cancel';
+
+        // Store cart snapshot so success route can create the order even if DB cart changes
+        req.session.pendingCart = cartItems;
+
+        paypalService.createOrder(total.toFixed(2), returnUrl, cancelUrl)
+          .then(function (ppOrder) {
+            const approval = ppOrder.links && ppOrder.links.find(function (l) {
+              return l.rel === 'approve';
+            });
+
+            if (!approval) {
+              console.log('PayPal createOrder response:', ppOrder);
+              req.flash('error', 'PayPal approval link not found. Check .env and PayPal response.');
+              return res.redirect('/checkout');
+            }
+
+            req.session.paypalOrderId = ppOrder.id;
+            return res.redirect(approval.href);
+          })
+          .catch(function (e) {
+            console.error('PayPal createOrder error:', e);
+            req.flash('error', 'PayPal error while creating order.');
+            return res.redirect('/checkout');
+          });
+      }
+
+      // -----------------------
+      // helper: create local order + items + reduce stock + clear cart
+      // -----------------------
+      function createLocalOrder(cartItems, opts) {
         const ts = Date.now().toString(36).toUpperCase();
         const orderData = {
           user_id: userId,
           referenceId: 'REF-' + ts,
           orderId: 'ORD-' + ts,
-          transactionId: null,
-          paymentMode: paymentMode,
-          status: 'PAID'
+          transactionId: opts.transactionId || null,
+          paymentMode: opts.paymentMode,
+          status: opts.status
         };
 
         Orders.create(orderData, function (err3, newOrder) {
           if (err3) {
+            console.error('Orders.create error:', err3);
             req.flash('error', 'Order creation failed.');
             return res.redirect('/checkout');
           }
 
           const orderId = newOrder.id;
-          let itemsRemaining = cartItems.length;
+          let remaining = cartItems.length;
 
-          // Insert each order item
-          cartItems.forEach(item => {
+          cartItems.forEach(function (item) {
             const unit = Number(item.price);
             const qty = Number(item.quantity);
 
@@ -255,28 +322,255 @@ const cartController = {
               quantity: qty,
               subtotal: unit * qty
             }, function (err4) {
+              if (err4) console.error('OrderItems.addItem error:', err4);
 
-              // Step 3: Reduce stock in database
               Product.decreaseStock(item.product_id, qty, function (err5) {
                 if (err5) console.error('Stock update failed:', err5);
 
-                itemsRemaining--;
-                if (itemsRemaining === 0) finalizeOrder(orderId);
+                remaining--;
+                if (remaining === 0) finalize(orderId);
               });
-
             });
           });
         });
       }
 
-      // Step 4: Clear cart and redirect
-      function finalizeOrder(orderId) {
+      function finalize(orderId) {
         CartItems.clearUserCart(userId, function () {
           req.flash('success', 'Order placed successfully!');
           return res.redirect('/orders/' + orderId);
         });
       }
     });
+  },
+
+  // GET /paypal/success?token=...
+  // Capture PayPal payment, then create local order as PAID, then reduce stock + clear cart.
+  paypalSuccess(req, res) {
+    const userId = req.session.user.id;
+    const paypalOrderId = req.query.token || req.session.paypalOrderId;
+
+    if (!paypalOrderId) {
+      req.flash('error', 'Missing PayPal token.');
+      return res.redirect('/checkout');
+    }
+
+    paypalService.captureOrder(paypalOrderId)
+      .then(function (capture) {
+        if (!capture || capture.status !== 'COMPLETED') {
+          req.flash('error', 'PayPal payment not completed.');
+          return res.redirect('/checkout');
+        }
+
+        // Use snapshot cart if available; else reload from DB
+        const snapshot = req.session.pendingCart;
+
+        if (snapshot && snapshot.length > 0) {
+          return createPaidOrderFromCart(snapshot, capture.id || paypalOrderId);
+        }
+
+        CartItems.getAllByUser(userId, function (err, cart) {
+          if (err || !cart || cart.length === 0) {
+            req.flash('error', 'Cart missing after payment. Contact support.');
+            return res.redirect('/cart');
+          }
+          return createPaidOrderFromCart(cart, capture.id || paypalOrderId);
+        });
+      })
+      .catch(function (e) {
+        console.error('PayPal capture error:', e);
+        req.flash('error', 'PayPal capture failed.');
+        return res.redirect('/checkout');
+      });
+
+    function createPaidOrderFromCart(cartItems, transactionId) {
+      // Optional: validate stock again
+      let checked = 0;
+      let stockError = null;
+
+      cartItems.forEach(function (item) {
+        Product.getById(item.product_id, function (err2, product) {
+          if (err2 || !product) {
+            stockError = 'Product not found for one of the items.';
+          } else if (product.quantity < item.quantity) {
+            stockError = 'Not enough stock for ' + product.productName + '.';
+          }
+
+          checked++;
+          if (checked === cartItems.length) {
+            if (stockError) {
+              req.flash('error', stockError);
+              return res.redirect('/cart');
+            }
+            return createOrderNow(cartItems, transactionId);
+          }
+        });
+      });
+
+      function createOrderNow(items, tx) {
+        const ts = Date.now().toString(36).toUpperCase();
+        Orders.create({
+          user_id: userId,
+          referenceId: 'REF-' + ts,
+          orderId: 'ORD-' + ts,
+          transactionId: tx,
+          paymentMode: 'PAYPAL',
+          status: 'PAID'
+        }, function (err3, newOrder) {
+          if (err3) {
+            console.error('Orders.create after PayPal error:', err3);
+            req.flash('error', 'Order creation failed after payment.');
+            return res.redirect('/checkout');
+          }
+
+          const orderId = newOrder.id;
+          let remaining = items.length;
+
+          items.forEach(function (item) {
+            const unit = Number(item.price);
+            const qty = Number(item.quantity);
+
+            OrderItems.addItem({
+              order_id: orderId,
+              product_id: item.product_id,
+              product_name: item.productName,
+              unit_price: unit,
+              quantity: qty,
+              subtotal: unit * qty
+            }, function (err4) {
+              if (err4) console.error('OrderItems.addItem error:', err4);
+
+              Product.decreaseStock(item.product_id, qty, function (err5) {
+                if (err5) console.error('Stock decrease error:', err5);
+
+                remaining--;
+                if (remaining === 0) finish(orderId);
+              });
+            });
+          });
+        });
+      }
+
+      function finish(orderId) {
+        CartItems.clearUserCart(userId, function () {
+          req.session.paypalOrderId = null;
+          req.session.pendingCart = null;
+          req.flash('success', 'PayPal payment successful!');
+          return res.redirect('/orders/' + orderId);
+        });
+      }
+    }
+  },
+
+  // GET /paypal/cancel
+  paypalCancel(req, res) {
+    req.session.paypalOrderId = null;
+    req.session.pendingCart = null;
+    req.flash('error', 'PayPal payment cancelled.');
+    return res.redirect('/checkout');
+  },
+
+  paypalCreateOrder(req, res) {
+    const userId = req.session.user.id;
+
+    CartItems.getAllByUser(userId, function (err, cart) {
+      if (err || !cart || cart.length === 0) {
+        return res.status(400).json({ error: 'Cart is empty' });
+      }
+
+      // validate stock (simple version)
+      let checked = 0;
+      let stockError = null;
+
+      cart.forEach(function (item) {
+        Product.getById(item.product_id, function (err2, product) {
+          if (err2 || !product || product.quantity < item.quantity) {
+            stockError = 'Not enough stock for ' + (product ? product.productName : 'an item');
+          }
+          checked++;
+          if (checked === cart.length) {
+            if (stockError) return res.status(400).json({ error: stockError });
+
+            let total = 0;
+            cart.forEach(function (ci) {
+              total += Number(ci.price) * Number(ci.quantity);
+            });
+
+            paypalService.createOrder(total.toFixed(2), null, null)
+              .then(function (ppOrder) {
+                return res.json({ id: ppOrder.id });
+              })
+              .catch(function (e) {
+                console.error('PayPal createOrder error:', e);
+                return res.status(500).json({ error: 'PayPal createOrder failed' });
+              });
+          }
+        });
+      });
+    });
+  },
+
+  paypalCaptureOrder(req, res) {
+    const userId = req.session.user.id;
+    const orderID = req.body.orderID;
+
+    if (!orderID) return res.status(400).json({ error: 'Missing orderID' });
+
+    paypalService.captureOrder(orderID)
+      .then(function (capture) {
+        if (!capture || capture.status !== 'COMPLETED') {
+          return res.status(400).json({ error: 'Payment not completed' });
+        }
+
+        // After capture: create local order, reduce stock, clear cart
+        CartItems.getAllByUser(userId, function (err, cart) {
+          if (err || !cart || cart.length === 0) {
+            return res.status(400).json({ error: 'Cart is empty after payment' });
+          }
+
+          const ts = Date.now().toString(36).toUpperCase();
+          Orders.create({
+            user_id: userId,
+            referenceId: 'REF-' + ts,
+            orderId: 'ORD-' + ts,
+            transactionId: capture.id || orderID,
+            paymentMode: 'PAYPAL',
+            status: 'PAID'
+          }, function (err3, newOrder) {
+            if (err3) return res.status(500).json({ error: 'Order creation failed' });
+
+            const localOrderId = newOrder.id;
+            let remaining = cart.length;
+
+            cart.forEach(function (item) {
+              const unit = Number(item.price);
+              const qty = Number(item.quantity);
+
+              OrderItems.addItem({
+                order_id: localOrderId,
+                product_id: item.product_id,
+                product_name: item.productName,
+                unit_price: unit,
+                quantity: qty,
+                subtotal: unit * qty
+              }, function () {
+                Product.decreaseStock(item.product_id, qty, function () {
+                  remaining--;
+                  if (remaining === 0) {
+                    CartItems.clearUserCart(userId, function () {
+                      return res.json({ ok: true, localOrderId: localOrderId });
+                    });
+                  }
+                });
+              });
+            });
+          });
+        });
+      })
+      .catch(function (e) {
+        console.error('PayPal captureOrder error:', e);
+        return res.status(500).json({ error: 'PayPal capture failed' });
+      });
   }
 };
 
