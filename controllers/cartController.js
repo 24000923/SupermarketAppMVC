@@ -6,6 +6,8 @@ const CartItems = require('../models/cart_items');
 const Orders = require('../models/orders');
 const OrderItems = require('../models/order_items');
 const paypalService = require('../services/paypal');
+const netsService = require('../services/nets');
+const QRCode = require('qrcode');
 
 const cartController = {
 
@@ -184,10 +186,13 @@ const cartController = {
       res.render('checkout', {
         user: req.session.user,
         cart: rows || [],
-        paypalClientId: process.env.PAYPAL_CLIENT_ID
+        paypalClientId: process.env.PAYPAL_CLIENT_ID,
+        errors: req.flash('error'),
+        messages: req.flash('success')
       });
     });
   },
+
 
   // POST /checkout — validates stock first, then:
   // - PAYPAL: create PayPal order + redirect to approval link
@@ -571,6 +576,217 @@ const cartController = {
         console.error('PayPal captureOrder error:', e);
         return res.status(500).json({ error: 'PayPal capture failed' });
       });
+  },
+
+  // GET /nets/qr — show NETS QR code payment page
+  netsQrPage(req, res) {
+    try {
+      if (!req.session || !req.session.user || !req.session.user.id) {
+        req.flash('error', 'Please log in again.');
+        return res.redirect('/login');
+      }
+
+      const userId = req.session.user.id;
+
+      CartItems.getAllByUser(userId, function (err, cart) {
+        if (err) {
+          console.error('CartItems.getAllByUser error:', err);
+          req.flash('error', 'Failed to load cart.');
+          return res.redirect('/cart');
+        }
+
+        if (!cart || cart.length === 0) {
+          req.flash('error', 'Cart is empty.');
+          return res.redirect('/cart');
+        }
+
+        // 1) Validate stock for all items first (clean async handling)
+        const stockChecks = cart.map(function (item) {
+          return new Promise(function (resolve) {
+            Product.getById(item.product_id, function (err2, product) {
+              if (err2 || !product) {
+                return resolve({
+                  ok: false,
+                  message: 'Product not found for one of the items.'
+                });
+              }
+
+              if (Number(product.quantity) < Number(item.quantity)) {
+                return resolve({
+                  ok: false,
+                  message: 'Not enough stock for ' + product.productName + '.'
+                });
+              }
+
+              return resolve({ ok: true });
+            });
+          });
+        });
+
+        Promise.all(stockChecks)
+          .then(function (results) {
+            const firstFail = results.find(function (r) { return !r.ok; });
+
+            if (firstFail) {
+              req.flash('error', firstFail.message);
+              return res.redirect('/cart');
+            }
+
+            // 2) Store snapshot for later finalize
+            req.session.netsPendingCart = cart;
+
+            // 3) Compute total
+            let total = 0;
+            cart.forEach(function (ci) {
+              total += Number(ci.price) * Number(ci.quantity);
+            });
+
+            const netsPayload = {
+              txn_id: process.env.NETS_TXN_ID || 'sandbox_nets|m|8ff8e5b6-d43e-4786-8ac5-7accf8c5bd9b',
+              amt_in_dollars: Number(total.toFixed(2)),
+              notify_mobile: 0
+            };
+
+            // 4) Call NETS to generate QR
+            return netsService.initTransaction(netsPayload)
+              .then(function (netsResp) {
+                if (!netsResp) {
+                  req.flash('error', 'NETS returned empty response.');
+                  return res.redirect('/checkout');
+                }
+
+                const qrBase64 = netsResp.qr_code;
+                const txnRetrievalRef = netsResp.txn_retrieval_ref;
+
+                if (!qrBase64 || !txnRetrievalRef) {
+                  console.log('NETS response:', netsResp);
+                  req.flash('error', 'NETS response missing qr_code / txn_retrieval_ref.');
+                  return res.redirect('/checkout');
+                }
+
+                return res.render('netsQr', {
+                  title: 'Scan to Pay',
+                  user: req.session.user,
+                  total: total.toFixed(2),
+                  qrCodeUrl: 'data:image/png;base64,' + qrBase64,
+                  txnRetrievalRef: txnRetrievalRef,
+                  netsPayload: netsPayload,
+
+                  // For SSE / EventSourcePolyfill auth headers (if your netsQr.ejs uses it)
+                  apiKey: process.env.API_KEY,
+                  projectId: process.env.PROJECT_ID
+                });
+              })
+              .catch(function (err3) {
+                const detail =
+                  err3 && err3.response && err3.response.data
+                    ? JSON.stringify(err3.response.data)
+                    : (err3 && err3.message ? err3.message : String(err3));
+
+                console.error('NETS initTransaction error:', detail);
+
+                req.flash('error', 'NETS error: ' + detail);
+                return res.redirect('/checkout');
+              });
+          })
+          .catch(function (e) {
+            console.error('Stock validation error:', e);
+            req.flash('error', 'Failed to validate stock.');
+            return res.redirect('/cart');
+          });
+      });
+    } catch (e) {
+      console.error('netsQrPage unexpected error:', e);
+      req.flash('error', 'Something went wrong.');
+      return res.redirect('/checkout');
+    }
+  },
+
+  netsCheckStatus(req, res) {
+    const txn = req.query.txnRetrievalRef;
+    if (!txn) return res.status(400).json({ error: 'Missing txnRetrievalRef' });
+
+    netsService.queryStatus(txn)
+      .then(function (result) {
+        return res.json({ status: result.status });
+      })
+      .catch(function (err) {
+        console.error(
+          'NETS queryStatus error:',
+          err && err.response ? err.response.data : err
+        );
+        return res.json({ status: 'FAIL' });
+      });
+  },
+
+  // POST /nets/confirm — finalize NETS payment (mock)
+  netsConfirmPayment(req, res) {
+    const userId = req.session.user.id;
+    const result = req.body.result; // "success" or "fail"
+
+    if (result !== 'success') {
+      req.flash('error', 'NETS payment failed.');
+      return res.redirect('/netsTxnFailStatus');
+    }
+
+    const cart = req.session.netsPendingCart;
+
+    if (!cart || cart.length === 0) {
+      req.flash('error', 'No pending NETS payment found.');
+      return res.redirect('/checkout');
+    }
+
+    // Create order + items + reduce stock + clear cart
+    const ts = Date.now().toString(36).toUpperCase();
+    Orders.create({
+      user_id: userId,
+      referenceId: 'REF-' + ts,
+      orderId: 'ORD-' + ts,
+      transactionId: 'NETS-' + ts, // mock transaction id
+      paymentMode: 'NETS',
+      status: 'PAID'
+    }, function (err3, newOrder) {
+      if (err3) {
+        req.flash('error', 'Order creation failed.');
+        return res.redirect('/checkout');
+      }
+
+      const orderId = newOrder.id;
+      let remaining = cart.length;
+
+      cart.forEach(function (item) {
+        const unit = Number(item.price);
+        const qty = Number(item.quantity);
+
+        OrderItems.addItem({
+          order_id: orderId,
+          product_id: item.product_id,
+          product_name: item.productName,
+          unit_price: unit,
+          quantity: qty,
+          subtotal: unit * qty
+        }, function () {
+          Product.decreaseStock(item.product_id, qty, function () {
+            remaining--;
+            if (remaining === 0) {
+              CartItems.clearUserCart(userId, function () {
+                req.session.netsPendingCart = null;
+                req.flash('success', 'NETS payment successful!');
+                return res.redirect('/orders/' + orderId); // invoice page
+              });
+            }
+          });
+        });
+      });
+    });
+  },
+
+  netsFailPage(req, res) {
+    // Optional: clear pending cart so user can retry cleanly
+    req.session.netsPendingCart = null;
+
+    // show a small fail page that redirects back to checkout
+    return res.render('netsTxnFailStatus', { user: req.session.user });
   }
 };
 

@@ -6,6 +6,11 @@ const flash = require('connect-flash');
 const multer = require('multer');
 const path = require('path');
 const { checkAuthenticated, checkAdmin } = require('./middleware');
+const axios = require("axios");
+
+
+require('dotenv').config();
+
 
 const app = express();
 
@@ -129,6 +134,12 @@ app.get('/paypal/success', checkAuthenticated, cartController.paypalSuccess);
 app.get('/paypal/cancel', checkAuthenticated, cartController.paypalCancel);
 app.post('/api/paypal/create-order', checkAuthenticated, cartController.paypalCreateOrder);
 app.post('/api/paypal/capture-order', checkAuthenticated, cartController.paypalCaptureOrder);
+
+// ---------- NETS Routes ----------
+app.get('/netsQr', checkAuthenticated, cartController.netsQrPage);
+app.get('/nets/status', checkAuthenticated, cartController.netsCheckStatus);
+app.post('/netsTxnSuccessStatus', checkAuthenticated, cartController.netsConfirmPayment);
+app.get('/netsTxnFailStatus', checkAuthenticated, cartController.netsFailPage);
 
 // ---------- Order Routes ----------
 app.get('/orders', checkAuthenticated, orderController.listMyOrders);

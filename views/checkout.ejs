@@ -18,6 +18,23 @@
   <main class="container mt-4">
     <h2>Checkout</h2>
 
+    <% if (errors && errors.length > 0) { %>
+      <div class="alert alert-danger">
+        <% errors.forEach(function(e){ %>
+          <div><%= e %></div>
+        <% }) %>
+      </div>
+    <% } %>
+
+    <% if (messages && messages.length > 0) { %>
+      <div class="alert alert-success">
+        <% messages.forEach(function(m){ %>
+          <div><%= m %></div>
+        <% }) %>
+      </div>
+    <% } %>
+
+
     <% if (!cart || cart.length === 0) { %>
       <p>Your cart is empty. <a href="/shopping">Go shopping</a></p>
     <% } else { %>
@@ -55,7 +72,7 @@
         <select id="paymentMode" class="form-select" required>
           <option value="">Select...</option>
           <option value="NETS">NETS</option>
-          <option value="PAYPAL">PayPal</option>
+          <option value="PAYPAL">PayPal/Debit or Credit Card</option>
         </select>
       </div>
 
@@ -68,7 +85,7 @@
       </div>
 
       <!-- NETS Place Order -->
-      <form id="nets-form" action="/checkout" method="POST" class="mt-3" style="display:none;">
+      <form id="nets-form" action="/netsQr" method="GET" class="mt-3" style="display:none;">
         <input type="hidden" name="paymentMode" value="NETS">
         <button type="submit" class="btn btn-success">Place Order</button>
         <a href="/cart" class="btn btn-secondary ms-2">Back to Cart</a>
