@@ -144,6 +144,7 @@ app.get('/netsTxnFailStatus', checkAuthenticated, cartController.netsFailPage);
 // ---------- Order Routes ----------
 app.get('/orders', checkAuthenticated, orderController.listMyOrders);
 app.get('/orders/:id', checkAuthenticated, orderController.viewOrderDetails);
+app.post('/orders/:id/cancel', checkAuthenticated, orderController.cancelOrder);
 
 // ---------- Server ----------
 const PORT = process.env.PORT || 3000;

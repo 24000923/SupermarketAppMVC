@@ -101,6 +101,16 @@
         Print Order
       </button>
 
+      <% const statusUpper = String(order.status || '').toUpperCase(); %>
+      <% if (statusUpper !== 'CANCELLED') { %>
+        <form method="POST" action="/orders/<%= order.id %>/cancel" class="d-inline">
+          <button class="btn btn-danger mt-3 no-print"
+            onclick="return confirm('Cancel this order? Stock will return and refund will be processed (if paid).');">
+            Cancel Order
+          </button>
+        </form>
+      <% } %>
+      
     <% } %>
   </main>
 

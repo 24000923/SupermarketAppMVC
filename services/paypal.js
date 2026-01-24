@@ -53,4 +53,28 @@ async function captureOrder(orderId) {
   return await response.json();
 }
 
-module.exports = { createOrder, captureOrder };
+async function refundCapture(captureId, amount) {
+  const accessToken = await getAccessToken();
+
+  const body = amount
+    ? JSON.stringify({ amount: { currency_code: 'SGD', value: String(amount) } })
+    : JSON.stringify({}); // refund full capture
+
+  const response = await fetch(
+    PAYPAL_API + '/v2/payments/captures/' + captureId + '/refund',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer ' + accessToken
+      },
+      body: body
+    }
+  );
+
+  const data = await response.json();
+  data.httpStatus = response.status;   // helpful for debugging
+  return data;
+}
+
+module.exports = { createOrder, captureOrder, refundCapture };

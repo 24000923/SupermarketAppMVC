@@ -516,29 +516,49 @@ const cartController = {
   },
 
   paypalCaptureOrder(req, res) {
-    const userId = req.session.user.id;
+    const userId = req.session.user && req.session.user.id;
     const orderID = req.body.orderID;
 
+    if (!userId) return res.status(401).json({ error: 'Not logged in' });
     if (!orderID) return res.status(400).json({ error: 'Missing orderID' });
 
     paypalService.captureOrder(orderID)
       .then(function (capture) {
-        if (!capture || capture.status !== 'COMPLETED') {
+        if (!capture || String(capture.status).toUpperCase() !== 'COMPLETED') {
+          console.log('PayPal capture not completed:', capture);
           return res.status(400).json({ error: 'Payment not completed' });
         }
 
-        // After capture: create local order, reduce stock, clear cart
+        // ✅ Get REAL PayPal captureId (refunds need this)
+        var captureId = null;
+        try {
+          captureId = capture.purchase_units[0].payments.captures[0].id;
+        } catch (e) {
+          captureId = null;
+        }
+
+        console.log('PayPal orderID:', orderID);
+        console.log('PayPal captureId:', captureId);
+
+        if (!captureId) {
+          console.log('PayPal capture response:', JSON.stringify(capture, null, 2));
+          return res.status(500).json({ error: 'Could not extract PayPal captureId' });
+        }
+
         CartItems.getAllByUser(userId, function (err, cart) {
-          if (err || !cart || cart.length === 0) {
-            return res.status(400).json({ error: 'Cart is empty after payment' });
-          }
+          if (err) return res.status(500).json({ error: 'Failed to load cart' });
+          if (!cart || cart.length === 0) return res.status(400).json({ error: 'Cart is empty after payment' });
 
           const ts = Date.now().toString(36).toUpperCase();
+
           Orders.create({
             user_id: userId,
             referenceId: 'REF-' + ts,
             orderId: 'ORD-' + ts,
-            transactionId: capture.id || orderID,
+
+            // ✅ store captureId for refunds
+            transactionId: captureId,
+
             paymentMode: 'PAYPAL',
             status: 'PAID'
           }, function (err3, newOrder) {
@@ -546,6 +566,7 @@ const cartController = {
 
             const localOrderId = newOrder.id;
             let remaining = cart.length;
+            let failed = false;
 
             cart.forEach(function (item) {
               const unit = Number(item.price);
@@ -558,11 +579,25 @@ const cartController = {
                 unit_price: unit,
                 quantity: qty,
                 subtotal: unit * qty
-              }, function () {
-                Product.decreaseStock(item.product_id, qty, function () {
-                  remaining--;
+              }, function (oiErr) {
+                if (failed) return;
+                if (oiErr) {
+                  failed = true;
+                  return res.status(500).json({ error: 'Order item creation failed' });
+                }
+
+                Product.decreaseStock(item.product_id, qty, function (stErr) {
+                  if (failed) return;
+                  if (stErr) {
+                    failed = true;
+                    return res.status(500).json({ error: 'Stock update failed' });
+                  }
+
+                  remaining -= 1;
+
                   if (remaining === 0) {
-                    CartItems.clearUserCart(userId, function () {
+                    CartItems.clearUserCart(userId, function (ccErr) {
+                      if (ccErr) return res.status(500).json({ error: 'Cart clear failed' });
                       return res.json({ ok: true, localOrderId: localOrderId });
                     });
                   }

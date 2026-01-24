@@ -96,6 +96,20 @@ const ProductModel = {
     });
   },
 
+  // Increase stock (used for order cancellation / refunds)
+  increaseStock(id, quantity, callback) {
+    const sql = `
+      UPDATE products
+      SET quantity = quantity + ?
+      WHERE id = ?
+    `;
+
+    db.query(sql, [quantity, id], function (err, result) {
+      if (err) return callback(err);
+      callback(null, { affectedRows: result.affectedRows });
+    });
+  },
+
   getLowStock(threshold, callback) {
     const sql = 'SELECT id, productName, quantity, price FROM products WHERE quantity <= ?';
     db.query(sql, [threshold], callback);
