@@ -141,6 +141,11 @@ app.get('/nets/status', checkAuthenticated, cartController.netsCheckStatus);
 app.post('/netsTxnSuccessStatus', checkAuthenticated, cartController.netsConfirmPayment);
 app.get('/netsTxnFailStatus', checkAuthenticated, cartController.netsFailPage);
 
+// ---------- Stripe Routes ----------
+app.post("/api/stripe/create-checkout-session", checkAuthenticated, cartController.stripeCreateCheckoutSession);
+app.get("/stripe/success", checkAuthenticated, cartController.stripeSuccess);
+app.get("/stripe/cancel", checkAuthenticated, cartController.stripeCancel);
+
 // ---------- Order Routes ----------
 app.get('/orders', checkAuthenticated, orderController.listMyOrders);
 app.get('/orders/:id', checkAuthenticated, orderController.viewOrderDetails);

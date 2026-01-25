@@ -7,6 +7,7 @@ const Orders = require('../models/orders');
 const OrderItems = require('../models/order_items');
 const paypalService = require('../services/paypal');
 const netsService = require('../services/nets');
+const stripeSvc = require("../services/stripe");
 const { sendMail } = require("../services/mailer");
 const { paymentSuccessTemplate } = require("../services/emailTemplates");
 const QRCode = require('qrcode');
@@ -1005,7 +1006,150 @@ const cartController = {
 
     // show a small fail page that redirects back to checkout
     return res.render('netsTxnFailStatus', { user: req.session.user });
-  }
+  },
+
+  // POST /api/stripe/create-checkout-session
+  stripeCreateCheckoutSession(req, res) {
+    const userId = req.session.user.id;
+
+    const stripe = stripeSvc.getStripeClient();
+
+    CartItems.getAllByUser(userId, function (err, cart) {
+      if (err || !cart || cart.length === 0) {
+        return res.status(400).json({ error: "Cart is empty." });
+      }
+
+      // Build Stripe line_items from cart
+      const lineItems = cart.map(function (item) {
+        return {
+          quantity: Number(item.quantity),
+          price_data: {
+            currency: "sgd",
+            product_data: {
+              name: item.productName
+            },
+            // Stripe amount is in cents
+            unit_amount: Math.round(Number(item.price) * 100)
+          }
+        };
+      });
+
+      // Save snapshot (same idea as your PayPal flow)
+      req.session.stripePendingCart = cart;
+
+      const baseUrl = req.protocol + "://" + req.get("host");
+
+      stripe.checkout.sessions.create({
+        mode: "payment",
+        line_items: lineItems,
+        success_url: baseUrl + "/stripe/success?session_id={CHECKOUT_SESSION_ID}",
+        cancel_url: baseUrl + "/stripe/cancel",
+        metadata: {
+          userId: String(userId)
+        }
+      })
+      .then(function (session) {
+        // Return the hosted checkout URL so frontend can redirect
+        return res.json({ url: session.url });
+      })
+      .catch(function (e) {
+        console.error("Stripe create session error:", e);
+        return res.status(500).json({ error: "Stripe failed to create session." });
+      });
+    });
+  },
+
+  // GET /stripe/success
+  stripeSuccess(req, res) {
+    const userId = req.session.user && req.session.user.id;
+    const stripe = stripeSvc.getStripeClient();
+
+    const sessionId = req.query.session_id;
+    if (!sessionId) {
+      req.flash("error", "Missing Stripe session_id.");
+      return res.redirect("/checkout");
+    }
+
+    // Retrieve session to confirm payment status
+    stripe.checkout.sessions.retrieve(sessionId)
+      .then(function (session) {
+        // payment_status usually becomes "paid" for successful card payments
+        if (!session || session.payment_status !== "paid") {
+          req.flash("error", "Stripe payment not completed.");
+          return res.redirect("/checkout");
+        }
+
+        const cartItems = req.session.stripePendingCart;
+        if (!cartItems || cartItems.length === 0) {
+          req.flash("error", "No pending cart found for Stripe.");
+          return res.redirect("/checkout");
+        }
+
+        // Create local order (same logic style as your createLocalOrder)
+        const ts = Date.now().toString(36).toUpperCase();
+        const orderData = {
+          user_id: userId,
+          referenceId: "REF-" + ts,
+          orderId: "ORD-" + ts,
+          transactionId: session.payment_intent || session.id, // store something unique
+          paymentMode: "STRIPE",
+          status: "PAID"
+        };
+
+        Orders.create(orderData, function (err3, newOrder) {
+          if (err3) {
+            console.error("Orders.create error:", err3);
+            req.flash("error", "Order creation failed.");
+            return res.redirect("/checkout");
+          }
+
+          const localOrderId = newOrder.id;
+          let remaining = cartItems.length;
+
+          cartItems.forEach(function (item) {
+            const unit = Number(item.price);
+            const qty = Number(item.quantity);
+
+            OrderItems.addItem({
+              order_id: localOrderId,
+              product_id: item.product_id,
+              product_name: item.productName,
+              unit_price: unit,
+              quantity: qty,
+              subtotal: unit * qty
+            }, function (err4) {
+              if (err4) console.error("OrderItems.addItem error:", err4);
+
+              Product.decreaseStock(item.product_id, qty, function (err5) {
+                if (err5) console.error("Stock update failed:", err5);
+
+                remaining--;
+                if (remaining === 0) {
+                  CartItems.clearUserCart(userId, function () {
+                    req.session.stripePendingCart = null;
+                    req.flash("success", "Stripe payment successful!");
+                    return res.redirect("/orders/" + localOrderId);
+                  });
+                }
+              });
+            });
+          });
+        });
+      })
+      .catch(function (e) {
+        console.error("Stripe retrieve session error:", e);
+        req.flash("error", "Stripe verification failed.");
+        return res.redirect("/checkout");
+      });
+  },
+
+  // GET /stripe/cancel
+  stripeCancel(req, res) {
+    req.session.stripePendingCart = null;
+    req.flash("error", "Stripe payment cancelled.");
+    return res.redirect("/checkout");
+  },
+
 };
 
 module.exports = cartController;
