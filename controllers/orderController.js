@@ -4,6 +4,8 @@ const OrderItems = require('../models/order_items');
 const Product = require('../models/product');
 const db = require('../db');
 const paypalService = require('../services/paypal');
+const { sendMail } = require("../services/mailer");
+const { refundSuccessTemplate } = require("../services/emailTemplates");
 
 
 const orderController = {
@@ -203,6 +205,39 @@ const orderController = {
               return res.redirect('/orders/' + orderId);
             }
 
+            // ✅ Send refund/cancellation email (non-blocking)
+            const userEmail = currentUser && currentUser.email;
+            const userName = currentUser && currentUser.name;
+
+            // Calculate refund amount (based on items)
+            let refundAmount = 0;
+            items.forEach(function (it) {
+              refundAmount += Number(it.unit_price) * Number(it.quantity);
+            });
+
+            // Pick method + reference
+            const refundMethod = (modeUpper === "PAYPAL") ? "PayPal" : "NETS/Other";
+            const refundRef = (modeUpper === "PAYPAL")
+              ? String(order.transactionId || "")
+              : ("CANCEL-" + String(orderId));
+
+            if (userEmail) {
+              sendMail(
+                userEmail,
+                "Order Cancelled / Refund Processed - Order #" + (order.orderId || orderId),
+                refundSuccessTemplate({
+                  name: userName,
+                  orderId: order.orderId || orderId,
+                  refundAmount: refundAmount,
+                  method: refundMethod,
+                  refundRef: refundRef,
+                  supportEmail: process.env.SUPPORT_EMAIL
+                })
+              ).catch(function (e) {
+                console.error("Refund email failed:", e && e.message ? e.message : e);
+              });
+            }
+
             req.flash('success', 'Order cancelled. Stock returned and refund processed.');
             return res.redirect('/orders/' + orderId);
           });
@@ -210,7 +245,6 @@ const orderController = {
       });
     });
   }
-
 };
 
 module.exports = orderController;
