@@ -1062,6 +1062,9 @@ const cartController = {
   // GET /stripe/success
   stripeSuccess(req, res) {
     const userId = req.session.user && req.session.user.id;
+    const userEmail = req.session.user && req.session.user.email;
+    const userName = req.session.user && (req.session.user.username || req.session.user.name);
+
     const stripe = stripeSvc.getStripeClient();
 
     const sessionId = req.query.session_id;
@@ -1070,11 +1073,9 @@ const cartController = {
       return res.redirect("/checkout");
     }
 
-    // Retrieve session to confirm payment status
     stripe.checkout.sessions.retrieve(sessionId)
       .then(function (session) {
-        // payment_status usually becomes "paid" for successful card payments
-        if (!session || session.payment_status !== "paid") {
+        if (!session || String(session.payment_status).toLowerCase() !== "paid") {
           req.flash("error", "Stripe payment not completed.");
           return res.redirect("/checkout");
         }
@@ -1085,18 +1086,33 @@ const cartController = {
           return res.redirect("/checkout");
         }
 
-        // Create local order (same logic style as your createLocalOrder)
+        // Prepare email data early (cart snapshot)
+        const orderItemsForEmail = [];
+        let totalAmount = 0;
+
+        cartItems.forEach(function (item) {
+          const unit = Number(item.price);
+          const qty = Number(item.quantity);
+          totalAmount += unit * qty;
+
+          orderItemsForEmail.push({
+            name: item.productName,
+            qty: qty
+          });
+        });
+
+        const txId = session.payment_intent || session.id;
+
+        // Create local order
         const ts = Date.now().toString(36).toUpperCase();
-        const orderData = {
+        Orders.create({
           user_id: userId,
           referenceId: "REF-" + ts,
           orderId: "ORD-" + ts,
-          transactionId: session.payment_intent || session.id, // store something unique
+          transactionId: txId,
           paymentMode: "STRIPE",
           status: "PAID"
-        };
-
-        Orders.create(orderData, function (err3, newOrder) {
+        }, function (err3, newOrder) {
           if (err3) {
             console.error("Orders.create error:", err3);
             req.flash("error", "Order creation failed.");
@@ -1105,10 +1121,12 @@ const cartController = {
 
           const localOrderId = newOrder.id;
           let remaining = cartItems.length;
+          let failed = false;
 
           cartItems.forEach(function (item) {
             const unit = Number(item.price);
             const qty = Number(item.quantity);
+            const subtotal = unit * qty;
 
             OrderItems.addItem({
               order_id: localOrderId,
@@ -1116,17 +1134,56 @@ const cartController = {
               product_name: item.productName,
               unit_price: unit,
               quantity: qty,
-              subtotal: unit * qty
+              subtotal: subtotal
             }, function (err4) {
-              if (err4) console.error("OrderItems.addItem error:", err4);
+              if (failed) return;
+
+              if (err4) {
+                failed = true;
+                console.error("OrderItems.addItem error:", err4);
+                req.flash("error", "Failed to create order items.");
+                return res.redirect("/checkout");
+              }
 
               Product.decreaseStock(item.product_id, qty, function (err5) {
-                if (err5) console.error("Stock update failed:", err5);
+                if (failed) return;
 
-                remaining--;
+                if (err5) {
+                  failed = true;
+                  console.error("Stock update failed:", err5);
+                  req.flash("error", "Stock update failed.");
+                  return res.redirect("/checkout");
+                }
+
+                remaining -= 1;
+
                 if (remaining === 0) {
-                  CartItems.clearUserCart(userId, function () {
+                  CartItems.clearUserCart(userId, function (ccErr) {
+                    if (ccErr) console.error("Cart clear failed:", ccErr);
+
                     req.session.stripePendingCart = null;
+
+                    // ✅ Send Stripe payment confirmation email (non-blocking)
+                    if (userEmail) {
+                      sendMail(
+                        userEmail,
+                        "Payment Successful - Order #" + (newOrder.orderId || localOrderId),
+                        paymentSuccessTemplate({
+                          name: userName,
+                          orderId: newOrder.orderId || localOrderId,
+                          amount: totalAmount,
+                          method: "Stripe",
+                          txnId: txId,
+                          items: orderItemsForEmail,
+                          supportEmail: process.env.SUPPORT_EMAIL
+                        })
+                      ).catch(function (e) {
+                        console.error("Stripe email send failed:", e && e.message ? e.message : e);
+                      });
+                    } else {
+                      console.log("No user email found in session; skipping Stripe email");
+                    }
+
                     req.flash("success", "Stripe payment successful!");
                     return res.redirect("/orders/" + localOrderId);
                   });

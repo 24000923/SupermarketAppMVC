@@ -216,10 +216,29 @@ const orderController = {
             });
 
             // Pick method + reference
-            const refundMethod = (modeUpper === "PAYPAL") ? "PayPal" : "NETS/Other";
-            const refundRef = (modeUpper === "PAYPAL")
-              ? String(order.transactionId || "")
-              : ("CANCEL-" + String(orderId));
+            let refundMethod = "Other";
+
+            if (modeUpper === "PAYPAL") {
+              refundMethod = "PayPal";
+            } else if (modeUpper === "NETS") {
+              refundMethod = "NETS QR";
+            } else if (modeUpper === "STRIPE") {
+              refundMethod = "Stripe";
+            }
+
+            
+            let refundRef = "";
+
+            if (modeUpper === "PAYPAL") {
+              refundRef = String(order.transactionId || "");
+            } else if (modeUpper === "STRIPE") {
+              // Not a refund id, but a real Stripe payment reference
+              refundRef = String(order.transactionId || "");
+            } else if (modeUpper === "NETS") {
+              refundRef = String(order.transactionId || "");
+            } else {
+              refundRef = "CANCEL-" + String(orderId);
+            }
 
             if (userEmail) {
               sendMail(
