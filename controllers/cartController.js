@@ -912,11 +912,14 @@ const cartController = {
     // Create order + items + reduce stock + clear cart
     const ts = Date.now().toString(36).toUpperCase();
 
+    const createdOrderId = "ORD-" + ts;
+    const createdTxnId = "NETS-" + ts;
+
     Orders.create({
       user_id: userId,
       referenceId: "REF-" + ts,
-      orderId: "ORD-" + ts,
-      transactionId: "NETS-" + ts, // mock transaction id
+      orderId: createdOrderId,
+      transactionId: createdTxnId, // mock transaction id
       paymentMode: "NETS",
       status: "PAID"
     }, function (err3, newOrder) {
@@ -926,6 +929,11 @@ const cartController = {
       }
 
       const localOrderId = newOrder.id;
+
+      // ✅ SAFETY: some DB create() callbacks may not include orderId/transactionId
+      const safeOrderId = newOrder.orderId || createdOrderId || localOrderId;
+      const safeTxnId = newOrder.transactionId || createdTxnId || ("NETS-" + safeOrderId);
+
       let remaining = cart.length;
       let failed = false;
 
@@ -964,7 +972,6 @@ const cartController = {
 
             if (remaining === 0) {
               CartItems.clearUserCart(userId, function (ccErr) {
-                // Even if cart clear fails, still proceed to order page, but log it
                 if (ccErr) console.error("Cart clear failed:", ccErr);
 
                 req.session.netsPendingCart = null;
@@ -973,13 +980,17 @@ const cartController = {
                 if (userEmail) {
                   sendMail(
                     userEmail,
-                    "Payment Successful - Order #" + (newOrder.orderId || localOrderId),
+                    "Payment Successful - Order #" + safeOrderId,
                     paymentSuccessTemplate({
                       name: userName,
-                      orderId: newOrder.orderId || localOrderId,
+                      orderId: safeOrderId,
                       amount: totalAmount,
                       method: "NETS QR",
-                      txnId: newOrder.transactionId, // "NETS-" + ts
+
+                      // ✅ pass BOTH to avoid template mismatch
+                      txnId: safeTxnId,
+                      transactionRef: safeTxnId,
+
                       items: orderItemsForEmail,
                       supportEmail: process.env.SUPPORT_EMAIL
                     })
@@ -991,7 +1002,7 @@ const cartController = {
                 }
 
                 req.flash("success", "NETS payment successful!");
-                return res.redirect("/orders/" + localOrderId); // invoice page
+                return res.redirect("/orders/" + localOrderId);
               });
             }
           });
@@ -999,6 +1010,7 @@ const cartController = {
       });
     });
   },
+
 
   netsFailPage(req, res) {
     // Optional: clear pending cart so user can retry cleanly
