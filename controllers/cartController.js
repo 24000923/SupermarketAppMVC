@@ -814,6 +814,8 @@ const cartController = {
                   return res.redirect('/checkout');
                 }
 
+                req.session.netsTxnRetrievalRef = txnRetrievalRef;
+
                 return res.render('netsQr', {
                   title: 'Scan to Pay',
                   user: req.session.user,
@@ -869,7 +871,7 @@ const cartController = {
       });
   },
 
-  // POST /nets/confirm — finalize NETS payment (mock)
+  // POST /nets/confirm — finalize NETS payment
   netsConfirmPayment(req, res) {
     const userId = req.session.user && req.session.user.id;
     const userEmail = req.session.user && req.session.user.email;
@@ -888,9 +890,16 @@ const cartController = {
     }
 
     const cart = req.session.netsPendingCart;
-
     if (!cart || cart.length === 0) {
       req.flash("error", "No pending NETS payment found.");
+      return res.redirect("/checkout");
+    }
+
+    // ✅ MUST use NETS txn id from NETS initTransaction step (stored in session)
+    const txnRetrievalRef = req.session.netsTxnRetrievalRef || null;
+    if (!txnRetrievalRef) {
+      console.warn("⚠️ netsTxnRetrievalRef missing in session. req.body:", req.body);
+      req.flash("error", "Missing NETS transaction reference. Please try again.");
       return res.redirect("/checkout");
     }
 
@@ -911,28 +920,25 @@ const cartController = {
 
     // Create order + items + reduce stock + clear cart
     const ts = Date.now().toString(36).toUpperCase();
-
     const createdOrderId = "ORD-" + ts;
-    const createdTxnId = "NETS-" + ts;
 
     Orders.create({
       user_id: userId,
       referenceId: "REF-" + ts,
       orderId: createdOrderId,
-      transactionId: createdTxnId, // mock transaction id
+      transactionId: txnRetrievalRef,   // ✅ REAL NETS txn_retrieval_ref ONLY
       paymentMode: "NETS",
       status: "PAID"
     }, function (err3, newOrder) {
-      if (err3) {
+      if (err3 || !newOrder) {
+        console.error("Orders.create NETS error:", err3);
         req.flash("error", "Order creation failed.");
         return res.redirect("/checkout");
       }
 
       const localOrderId = newOrder.id;
-
-      // ✅ SAFETY: some DB create() callbacks may not include orderId/transactionId
       const safeOrderId = newOrder.orderId || createdOrderId || localOrderId;
-      const safeTxnId = newOrder.transactionId || createdTxnId || ("NETS-" + safeOrderId);
+      const safeTxnId = newOrder.transactionId || txnRetrievalRef; // ✅ no generated fallback
 
       let remaining = cart.length;
       let failed = false;
@@ -974,7 +980,9 @@ const cartController = {
               CartItems.clearUserCart(userId, function (ccErr) {
                 if (ccErr) console.error("Cart clear failed:", ccErr);
 
+                // Clear NETS session data so it cannot be reused
                 req.session.netsPendingCart = null;
+                req.session.netsTxnRetrievalRef = null;
 
                 // ✅ Send NETS payment confirmation email (non-blocking)
                 if (userEmail) {
@@ -986,19 +994,14 @@ const cartController = {
                       orderId: safeOrderId,
                       amount: totalAmount,
                       method: "NETS QR",
-
-                      // ✅ pass BOTH to avoid template mismatch
                       txnId: safeTxnId,
                       transactionRef: safeTxnId,
-
                       items: orderItemsForEmail,
                       supportEmail: process.env.SUPPORT_EMAIL
                     })
                   ).catch(function (e) {
                     console.error("NETS email send failed:", e && e.message ? e.message : e);
                   });
-                } else {
-                  console.log("No user email found in session; skipping NETS confirmation email");
                 }
 
                 req.flash("success", "NETS payment successful!");
@@ -1010,6 +1013,7 @@ const cartController = {
       });
     });
   },
+
 
 
   netsFailPage(req, res) {
